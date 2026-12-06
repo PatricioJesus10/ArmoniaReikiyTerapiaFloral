@@ -4,6 +4,7 @@ import { useAuth } from "@/auth/auth-provider";
 import { PageHero } from "@/components/site";
 import { SupabaseSetupNotice } from "@/components/supabase-setup-notice";
 import { formatCLP, type Service } from "@/data/services";
+import type { QuoteStatus } from "@/lib/database.types";
 import { getErrorMessage } from "@/lib/error-message";
 import { supabase } from "@/lib/supabase";
 import {
@@ -17,11 +18,12 @@ export const Route = createFileRoute("/administracion")({
   component: AdminPage,
 });
 
-type QuoteStatus = "pending" | "reviewing" | "confirmed" | "cancelled";
 type AdminTab = "overview" | "quotes" | "services" | "users" | "content";
 
 interface AdminQuote {
   id: string;
+  user_id: string;
+  customer_email: string;
   price_clp: number;
   preferred_date: string;
   preferred_time: string;
@@ -38,6 +40,8 @@ interface AdminProfile {
   full_name: string;
   phone: string;
   is_active: boolean;
+  admin_enabled: boolean;
+  owner_enabled: boolean;
   created_at: string;
 }
 
@@ -53,12 +57,40 @@ interface ServiceDraft {
   imageUrl: string;
 }
 
+interface NewServiceDraft {
+  name: string;
+  duration: string;
+  price: string;
+  short: string;
+  description: string;
+  includes: string;
+  imageUrl: string;
+}
+
+const serviceImageExtensions: Record<string, string> = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+};
+
 const statuses: { value: QuoteStatus; label: string }[] = [
   { value: "pending", label: "Pendiente" },
-  { value: "reviewing", label: "En coordinación" },
+  { value: "reviewing", label: "En revisión" },
+  { value: "accepted", label: "Aceptada" },
   { value: "confirmed", label: "Confirmada" },
+  { value: "rejected", label: "Rechazada" },
   { value: "cancelled", label: "Cancelada" },
 ];
+
+const emptyNewService: NewServiceDraft = {
+  name: "",
+  duration: "50",
+  price: "",
+  short: "",
+  description: "",
+  includes: "",
+  imageUrl: "",
+};
 
 const tabs: { value: AdminTab; label: string }[] = [
   { value: "overview", label: "Resumen" },
@@ -132,18 +164,28 @@ function AdminPage() {
   const [quotes, setQuotes] = useState<AdminQuote[]>([]);
   const [profiles, setProfiles] = useState<AdminProfile[]>([]);
   const [drafts, setDrafts] = useState<Record<string, ServiceDraft>>({});
+  const [newService, setNewService] = useState<NewServiceDraft>({
+    ...emptyNewService,
+  });
+  const [newServiceImageFile, setNewServiceImageFile] = useState<File | null>(null);
   const [contentDraft, setContentDraft] = useState<SiteContent>({
     ...defaultSiteContent,
   });
   const [tab, setTab] = useState<AdminTab>("overview");
   const [loadingData, setLoadingData] = useState(true);
   const [savingService, setSavingService] = useState<string | null>(null);
+  const [creatingService, setCreatingService] = useState(false);
   const [savingContent, setSavingContent] = useState(false);
   const [updating, setUpdating] = useState<string | null>(null);
+  const [quoteFilter, setQuoteFilter] = useState<QuoteStatus | "all">("all");
+  const [quoteSearch, setQuoteSearch] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const isAdmin = user?.app_metadata.role === "admin";
+  const isAdmin =
+    user?.app_metadata.role === "admin" ||
+    user?.app_metadata.role === "owner";
+  const isOwner = user?.app_metadata.role === "owner";
 
   const loadAdminData = useCallback(async () => {
     if (!supabase) {
@@ -154,23 +196,49 @@ function AdminPage() {
     setLoadingData(true);
     setError(null);
     try {
-      const [quoteResult, profileResult] = await Promise.all([
+      const [quoteResult, profileResult, roleResult] = await Promise.all([
         supabase
           .from("quote_requests")
           .select(
-            "id, price_clp, preferred_date, preferred_time, message, status, created_at, profiles(full_name, email, phone), services(name)",
+            "id, user_id, customer_email, price_clp, preferred_date, preferred_time, message, status, created_at, services(name)",
           )
           .order("created_at", { ascending: false }),
         supabase
           .from("profiles")
           .select("id, email, full_name, phone, is_active, created_at")
           .order("created_at", { ascending: false }),
+        supabase.rpc("admin_list_user_roles"),
       ]);
 
       if (quoteResult.error) throw quoteResult.error;
       if (profileResult.error) throw profileResult.error;
-      setQuotes(quoteResult.data ?? []);
-      setProfiles(profileResult.data ?? []);
+      if (roleResult.error) throw roleResult.error;
+      const admins = new Set(
+        (roleResult.data ?? [])
+          .filter((role) => role.admin_enabled)
+          .map((role) => role.user_id),
+      );
+      const owners = new Set(
+        (roleResult.data ?? [])
+          .filter((role) => role.owner_enabled)
+          .map((role) => role.user_id),
+      );
+      const profilesById = new Map(
+        (profileResult.data ?? []).map((profile) => [profile.id, profile]),
+      );
+      setQuotes(
+        (quoteResult.data ?? []).map((quote) => ({
+          ...quote,
+          profiles: profilesById.get(quote.user_id) ?? null,
+        })),
+      );
+      setProfiles(
+        (profileResult.data ?? []).map((profile) => ({
+          ...profile,
+          admin_enabled: admins.has(profile.id),
+          owner_enabled: owners.has(profile.id),
+        })),
+      );
     } catch (caught: unknown) {
       setError(displayError(caught));
     } finally {
@@ -242,6 +310,33 @@ function AdminPage() {
     }
   }
 
+  async function setProfileAdmin(profile: AdminProfile) {
+    if (!supabase) return;
+    setUpdating(profile.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const { error: updateError } = await supabase.rpc(
+        "admin_set_user_admin",
+        {
+          p_user_id: profile.id,
+          p_is_admin: !profile.admin_enabled,
+        },
+      );
+      if (updateError) throw updateError;
+      await loadAdminData();
+      setNotice(
+        profile.admin_enabled
+          ? "Se quitaron los permisos. El usuario debe volver a iniciar sesión."
+          : "Se asignaron permisos de administrador. El usuario debe volver a iniciar sesión.",
+      );
+    } catch (caught: unknown) {
+      setError(displayError(caught));
+    } finally {
+      setUpdating(null);
+    }
+  }
+
   function updateServiceDraft<K extends keyof ServiceDraft>(
     id: string,
     key: K,
@@ -303,6 +398,116 @@ function AdminPage() {
     }
   }
 
+  async function createService(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase) return;
+
+    const name = newService.name.trim();
+    const id = name
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
+    const duration = Number(newService.duration);
+    const price = Number(newService.price);
+    const imageUrl = newService.imageUrl.trim();
+
+    if (!id || !name || allServices.some((service) => service.id === id)) {
+      setError(
+        id
+          ? "Ya existe un servicio con ese nombre. Cambia el nombre para crear otro."
+          : "El nombre debe incluir letras o números.",
+      );
+      return;
+    }
+    if (
+      !newService.price.trim() ||
+      !Number.isInteger(price) ||
+      price < 0 ||
+      !Number.isInteger(duration) ||
+      duration < 1
+    ) {
+      setError("Ingresa un precio válido y una duración mayor que cero.");
+      return;
+    }
+    if (imageUrl && !/^https:\/\/\S+$/i.test(imageUrl)) {
+      setError("Las imágenes deben usar una URL HTTPS válida.");
+      return;
+    }
+    if (newServiceImageFile) {
+      if (!serviceImageExtensions[newServiceImageFile.type]) {
+        setError("El archivo debe ser JPG, PNG o WebP.");
+        return;
+      }
+      if (newServiceImageFile.size > 5 * 1024 * 1024) {
+        setError("La imagen no puede superar los 5 MB.");
+        return;
+      }
+    }
+
+    setCreatingService(true);
+    setError(null);
+    setNotice(null);
+    let uploadedImagePath: string | null = null;
+    try {
+      let serviceImageUrl = imageUrl || null;
+      if (newServiceImageFile) {
+        const extension = serviceImageExtensions[newServiceImageFile.type];
+        uploadedImagePath = `${id}/${crypto.randomUUID()}.${extension}`;
+        const { error: uploadError } = await supabase.storage
+          .from("service-images")
+          .upload(uploadedImagePath, newServiceImageFile, {
+            cacheControl: "3600",
+            contentType: newServiceImageFile.type,
+            upsert: false,
+          });
+        if (uploadError) throw uploadError;
+        serviceImageUrl = supabase.storage
+          .from("service-images")
+          .getPublicUrl(uploadedImagePath).data.publicUrl;
+      }
+
+      const { error: insertError } = await supabase.from("services").insert({
+        id,
+        name,
+        duration_minutes: duration,
+        price_clp: price,
+        is_active: true,
+        short_description: newService.short.trim(),
+        description: newService.description.trim(),
+        includes: newService.includes
+          .split("\n")
+          .map((item) => item.trim())
+          .filter(Boolean),
+        image_url: serviceImageUrl,
+        display_order: allServices.length + 1,
+      });
+      if (insertError) {
+        if (uploadedImagePath) {
+          const { error: cleanupError } = await supabase.storage
+            .from("service-images")
+            .remove([uploadedImagePath]);
+          if (cleanupError) {
+            throw new Error(
+              `${displayError(insertError)} No se pudo limpiar el archivo subido: ${displayError(cleanupError)}`,
+            );
+          }
+        }
+        throw insertError;
+      }
+
+      setNewService({ ...emptyNewService });
+      setNewServiceImageFile(null);
+      await refreshSiteData();
+      setNotice("Se agregó el nuevo servicio al catálogo.");
+    } catch (caught: unknown) {
+      setError(displayError(caught));
+    } finally {
+      setCreatingService(false);
+    }
+  }
+
   async function saveContent(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!supabase) return;
@@ -341,7 +546,20 @@ function AdminPage() {
 
   const pendingCount = quotes.filter((quote) => quote.status === "pending").length;
   const reviewingCount = quotes.filter((quote) => quote.status === "reviewing").length;
+  const acceptedCount = quotes.filter((quote) => quote.status === "accepted").length;
   const confirmedCount = quotes.filter((quote) => quote.status === "confirmed").length;
+  const visibleQuotes = quotes.filter((quote) => {
+    const matchesStatus = quoteFilter === "all" || quote.status === quoteFilter;
+    const search = quoteSearch.trim().toLowerCase();
+    const matchesSearch =
+      !search ||
+      [
+        quote.profiles?.full_name,
+        quote.customer_email,
+        quote.services?.name,
+      ].some((value) => value?.toLowerCase().includes(search));
+    return matchesStatus && matchesSearch;
+  });
 
   return (
     <>
@@ -350,7 +568,7 @@ function AdminPage() {
         title="Administración del sitio"
         text="Gestiona las cotizaciones, los servicios, las cuentas y el contenido público."
       />
-      <section className="mx-auto max-w-6xl px-5 py-12 sm:py-16">
+      <section className="admin-surface mx-auto max-w-6xl px-5 py-12 sm:py-16">
         {!configured ? (
           <SupabaseSetupNotice />
         ) : authLoading ? (
@@ -413,16 +631,18 @@ function AdminPage() {
               </p>
             ) : tab === "overview" ? (
               <div className="mt-6 grid gap-5">
-                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
                   {[
                     { label: "Cotizaciones", value: quotes.length },
                     { label: "Pendientes", value: pendingCount },
-                    { label: "En coordinación", value: reviewingCount },
+                    { label: "En revisión", value: reviewingCount },
+                    { label: "Aceptadas", value: acceptedCount },
+                    { label: "Confirmadas", value: confirmedCount },
                     { label: "Usuarios", value: profiles.length },
                   ].map((item) => (
                     <article
                       key={item.label}
-                      className="rounded-2xl border border-border bg-card p-5 shadow-soft"
+                      className="admin-card rounded-2xl border border-border bg-card p-5 shadow-soft"
                     >
                       <p className="text-sm text-muted-foreground">{item.label}</p>
                       <p className="mt-2 font-display text-4xl font-semibold text-primary">
@@ -452,7 +672,9 @@ function AdminPage() {
                           className="flex flex-wrap justify-between gap-2 py-3"
                         >
                           <span>
-                            <strong>{quote.profiles?.full_name || "Cliente"}</strong>
+                            <strong>
+                              {quote.profiles?.full_name || quote.customer_email}
+                            </strong>
                             {" · "}
                             {quote.services?.name || "Servicio"}
                           </span>
@@ -479,10 +701,43 @@ function AdminPage() {
                 </p>
               ) : (
                 <div className="mt-6 grid gap-4">
-                  {quotes.map((quote) => (
+                  <div className="grid gap-3 rounded-2xl border border-border bg-card p-4 shadow-soft sm:grid-cols-[minmax(0,1fr)_14rem]">
+                    <label className="grid gap-1 text-sm font-semibold">
+                      Buscar cliente o servicio
+                      <input
+                        type="search"
+                        value={quoteSearch}
+                        onChange={(event) => setQuoteSearch(event.target.value)}
+                        placeholder="Nombre, correo o servicio"
+                        className="rounded-xl border border-input bg-background px-3 py-2 font-normal"
+                      />
+                    </label>
+                    <label className="grid gap-1 text-sm font-semibold">
+                      Filtrar por estado
+                      <select
+                        value={quoteFilter}
+                        onChange={(event) =>
+                          setQuoteFilter(event.target.value as QuoteStatus | "all")
+                        }
+                        className="rounded-xl border border-input bg-background px-3 py-2 font-normal"
+                      >
+                        <option value="all">Todos los estados</option>
+                        {statuses.map((status) => (
+                          <option key={status.value} value={status.value}>
+                            {status.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  {visibleQuotes.length === 0 ? (
+                    <p className="rounded-3xl bg-card p-8 text-center text-muted-foreground shadow-soft">
+                      No hay cotizaciones que coincidan con el filtro.
+                    </p>
+                  ) : visibleQuotes.map((quote) => (
                     <article
                       key={quote.id}
-                      className="rounded-3xl border border-border bg-card p-6 shadow-soft"
+                      className="admin-card rounded-3xl border border-border bg-card p-6 shadow-soft"
                     >
                       <div className="flex flex-wrap items-start justify-between gap-5">
                         <div>
@@ -493,7 +748,10 @@ function AdminPage() {
                             {quote.services?.name || "Servicio"}
                           </h2>
                           <p className="mt-2 text-sm text-muted-foreground">
-                            {quote.profiles?.email} · {quote.profiles?.phone}
+                            {quote.customer_email}
+                            {quote.profiles?.phone
+                              ? ` · ${quote.profiles.phone}`
+                              : ""}
                           </p>
                           <p className="mt-1 text-sm text-muted-foreground">
                             {quote.preferred_date} a las {quote.preferred_time.slice(0, 5)}
@@ -537,13 +795,146 @@ function AdminPage() {
               )
             ) : tab === "services" ? (
               <div className="mt-6 grid gap-5">
+                <form
+                  onSubmit={(event) => void createService(event)}
+                  className="admin-card grid gap-4 rounded-3xl border border-primary/20 bg-card p-6 shadow-soft sm:p-8"
+                >
+                  <div>
+                    <p className="text-sm font-semibold uppercase tracking-wide text-primary">
+                      Ampliar catálogo
+                    </p>
+                    <h2 className="mt-1 font-display text-2xl font-semibold">
+                      Agregar un servicio
+                    </h2>
+                    <p className="mt-1 text-sm text-muted-foreground">
+                      Se publicará al guardarlo. Puedes ocultarlo después sin perder sus datos.
+                    </p>
+                  </div>
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <label className="grid gap-1.5 text-sm font-semibold">
+                      Nombre
+                      <input
+                        required
+                        maxLength={100}
+                        value={newService.name}
+                        onChange={(event) =>
+                          setNewService((current) => ({ ...current, name: event.target.value }))
+                        }
+                        className="rounded-xl border border-input bg-background px-3 py-2 font-normal"
+                      />
+                    </label>
+                    <label className="grid gap-1.5 text-sm font-semibold">
+                      Precio (CLP)
+                      <input
+                        required
+                        type="number"
+                        min={0}
+                        step={1000}
+                        value={newService.price}
+                        onChange={(event) =>
+                          setNewService((current) => ({ ...current, price: event.target.value }))
+                        }
+                        className="rounded-xl border border-input bg-background px-3 py-2 font-normal"
+                      />
+                    </label>
+                    <label className="grid gap-1.5 text-sm font-semibold">
+                      Duración (minutos)
+                      <input
+                        required
+                        type="number"
+                        min={1}
+                        step={5}
+                        value={newService.duration}
+                        onChange={(event) =>
+                          setNewService((current) => ({ ...current, duration: event.target.value }))
+                        }
+                        className="rounded-xl border border-input bg-background px-3 py-2 font-normal"
+                      />
+                    </label>
+                    <label className="grid gap-1.5 text-sm font-semibold">
+                      Descripción breve
+                      <input
+                        maxLength={180}
+                        value={newService.short}
+                        onChange={(event) =>
+                          setNewService((current) => ({ ...current, short: event.target.value }))
+                        }
+                        className="rounded-xl border border-input bg-background px-3 py-2 font-normal"
+                      />
+                    </label>
+                    <label className="grid gap-1.5 text-sm font-semibold sm:col-span-2">
+                      Descripción
+                      <textarea
+                        rows={3}
+                        maxLength={2000}
+                        value={newService.description}
+                        onChange={(event) =>
+                          setNewService((current) => ({ ...current, description: event.target.value }))
+                        }
+                        className="rounded-xl border border-input bg-background px-3 py-2 font-normal"
+                      />
+                    </label>
+                    <label className="grid gap-1.5 text-sm font-semibold sm:col-span-2">
+                      Incluye (un elemento por línea)
+                      <textarea
+                        rows={3}
+                        value={newService.includes}
+                        onChange={(event) =>
+                          setNewService((current) => ({ ...current, includes: event.target.value }))
+                        }
+                        className="rounded-xl border border-input bg-background px-3 py-2 font-normal"
+                      />
+                    </label>
+                    <label className="grid gap-1.5 text-sm font-semibold sm:col-span-2">
+                      Imagen (URL HTTPS; opcional)
+                      <input
+                        type="url"
+                        value={newService.imageUrl}
+                        onChange={(event) =>
+                          setNewService((current) => ({ ...current, imageUrl: event.target.value }))
+                        }
+                        className="rounded-xl border border-input bg-background px-3 py-2 font-normal"
+                      />
+                    </label>
+                    <label className="grid gap-1.5 text-sm font-semibold sm:col-span-2">
+                      O sube una imagen desde tu dispositivo (JPG, PNG o WebP; máximo 5 MB)
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        onChange={(event) =>
+                          setNewServiceImageFile(event.target.files?.[0] ?? null)
+                        }
+                        className="rounded-xl border border-input bg-background px-3 py-2 font-normal file:mr-3 file:rounded-full file:border-0 file:bg-secondary file:px-4 file:py-2 file:font-semibold file:text-secondary-foreground"
+                      />
+                      {newServiceImageFile && (
+                        <span className="flex items-center gap-3 text-xs font-normal text-muted-foreground">
+                          {newServiceImageFile.name}
+                          <button
+                            type="button"
+                            onClick={() => setNewServiceImageFile(null)}
+                            className="font-semibold text-primary underline"
+                          >
+                            Quitar archivo
+                          </button>
+                        </span>
+                      )}
+                    </label>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={creatingService}
+                    className="account-primary-button bg-aurora-deep w-fit rounded-full px-5 py-3 font-semibold text-primary-foreground disabled:opacity-50"
+                  >
+                    {creatingService ? "Agregando…" : "Agregar servicio"}
+                  </button>
+                </form>
                 {allServices.map((service) => {
                   const draft = drafts[service.id];
                   if (!draft) return null;
                   return (
                     <article
                       key={service.id}
-                      className="grid gap-5 rounded-3xl border border-border bg-card p-6 shadow-soft md:grid-cols-[12rem_minmax(0,1fr)]"
+                      className="admin-card grid gap-5 rounded-3xl border border-border bg-card p-6 shadow-soft md:grid-cols-[12rem_minmax(0,1fr)]"
                     >
                       <img
                         src={service.image}
@@ -608,7 +999,7 @@ function AdminPage() {
                           />
                         </label>
                         <label className="grid gap-1.5 text-sm font-semibold sm:col-span-2">
-                          Imagen (URL HTTPS; vacío conserva la imagen original)
+                          Imagen (URL HTTPS; vacío usa la imagen predeterminada)
                           <input
                             type="url"
                             value={draft.imageUrl}
@@ -644,11 +1035,14 @@ function AdminPage() {
                   Todavía no hay cuentas registradas.
                 </p>
               ) : (
-                <div className="mt-6 grid gap-4">
+                <div className="admin-list-enter mt-6 grid gap-4">
+                  <p className="rounded-2xl bg-secondary p-4 text-sm text-secondary-foreground">
+                    Para dar acceso a alguien nuevo, debe registrarse y confirmar su correo primero. Después podrás asignarle el rol desde aquí; necesitará iniciar sesión nuevamente para que se apliquen los permisos.
+                  </p>
                   {profiles.map((profile) => (
                     <article
                       key={profile.id}
-                      className="flex flex-wrap items-center justify-between gap-4 rounded-3xl border border-border bg-card p-6 shadow-soft"
+                      className="admin-card flex flex-wrap items-center justify-between gap-4 rounded-3xl border border-border bg-card p-6 shadow-soft"
                     >
                       <div>
                         <p className="font-semibold">
@@ -661,20 +1055,42 @@ function AdminPage() {
                           Registrado {new Date(profile.created_at).toLocaleDateString("es-CL")}
                           {" · "}
                           {profile.is_active ? "Cuenta activa" : "Cuenta desactivada"}
+                          {" · "}
+                          {profile.owner_enabled
+                            ? "Propietaria del sitio"
+                            : profile.admin_enabled
+                              ? "Administrador"
+                              : "Cliente"}
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        disabled={updating === profile.id || profile.id === user.id}
-                        onClick={() => void setProfileActive(profile)}
-                        className="rounded-full border border-primary/30 px-5 py-2 text-sm font-semibold text-primary disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        {updating === profile.id
-                          ? "Actualizando…"
-                          : profile.is_active
-                            ? "Desactivar cotizaciones"
-                            : "Permitir cotizaciones"}
-                      </button>
+                      {isOwner && !profile.owner_enabled && (
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={updating === profile.id || profile.id === user.id}
+                            onClick={() => void setProfileAdmin(profile)}
+                            className="account-secondary-button rounded-full border border-primary/30 px-5 py-2 text-sm font-semibold text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {profile.id === user.id
+                              ? "Tu cuenta propietaria"
+                              : profile.admin_enabled
+                                ? "Quitar admin"
+                                : "Hacer admin"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={updating === profile.id || profile.id === user.id}
+                            onClick={() => void setProfileActive(profile)}
+                            className="account-secondary-button rounded-full border border-primary/30 px-5 py-2 text-sm font-semibold text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {updating === profile.id
+                              ? "Actualizando…"
+                              : profile.is_active
+                                ? "Suspender cuenta"
+                                : "Restaurar cuenta"}
+                          </button>
+                        </div>
+                      )}
                     </article>
                   ))}
                 </div>

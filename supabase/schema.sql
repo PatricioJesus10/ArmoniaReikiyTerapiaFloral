@@ -10,6 +10,21 @@ create table if not exists public.profiles (
 alter table public.profiles
   add column if not exists is_active boolean not null default true;
 
+do $$
+begin
+  if not exists (
+    select 1
+      from pg_constraint
+     where conname = 'profiles_phone_format'
+       and conrelid = 'public.profiles'::regclass
+  ) then
+    alter table public.profiles
+      add constraint profiles_phone_format
+      check (phone = '' or phone ~ '^\+569[0-9]{8}$');
+  end if;
+end;
+$$;
+
 create table if not exists public.services (
   id text primary key,
   name text not null,
@@ -83,16 +98,41 @@ update public.services
 
 create table if not exists public.quote_requests (
   id uuid primary key default gen_random_uuid(),
-  user_id uuid not null references public.profiles (id) on delete cascade,
+  user_id uuid not null references auth.users (id) on delete cascade,
+  customer_email text not null,
   service_id text not null references public.services (id),
   price_clp integer not null check (price_clp >= 0),
   preferred_date date not null,
   preferred_time time not null,
   message text check (message is null or char_length(message) <= 1000),
   status text not null default 'pending'
-    check (status in ('pending', 'reviewing', 'confirmed', 'cancelled')),
+    check (status in ('pending', 'reviewing', 'accepted', 'confirmed', 'rejected', 'cancelled')),
   created_at timestamptz not null default now()
 );
+
+alter table public.quote_requests
+  drop constraint if exists quote_requests_status_check;
+alter table public.quote_requests
+  add constraint quote_requests_status_check
+  check (status in ('pending', 'reviewing', 'accepted', 'confirmed', 'rejected', 'cancelled'));
+
+alter table public.quote_requests
+  add column if not exists customer_email text;
+
+update public.quote_requests as quote
+   set customer_email = profile.email
+  from public.profiles as profile
+ where quote.user_id = profile.id
+   and quote.customer_email is null;
+
+alter table public.quote_requests
+  alter column customer_email set not null;
+
+alter table public.quote_requests
+  drop constraint if exists quote_requests_user_id_fkey;
+alter table public.quote_requests
+  add constraint quote_requests_user_id_fkey
+  foreign key (user_id) references auth.users (id) on delete cascade;
 
 create table if not exists public.site_content (
   key text primary key check (
@@ -155,6 +195,10 @@ begin
   end if;
 
   verified_phone := coalesce(new.raw_user_meta_data ->> 'phone', '');
+  if verified_phone = '' then
+    return new;
+  end if;
+
   if verified_phone !~ '^\+569[0-9]{8}$' then
     raise exception 'Ingresa un teléfono celular chileno válido.';
   end if;
@@ -221,17 +265,107 @@ $$;
 drop trigger if exists on_auth_user_created on auth.users;
 drop trigger if exists on_auth_user_confirmed on auth.users;
 create trigger on_auth_user_confirmed
-  after insert or update of email_confirmed_at on auth.users
+  after insert or update of email, email_confirmed_at on auth.users
   for each row execute procedure public.handle_new_user();
+
+create or replace function public.update_my_profile(
+  p_full_name text,
+  p_phone text
+)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  safe_name text := trim(coalesce(p_full_name, ''));
+begin
+  if auth.uid() is null or not public.is_account_active() then
+    raise exception 'Esta cuenta no puede editar sus datos.';
+  end if;
+
+  if char_length(safe_name) < 2 or char_length(safe_name) > 100 then
+    raise exception 'El nombre debe tener entre 2 y 100 caracteres.';
+  end if;
+
+  if coalesce(p_phone, '') !~ '^\+569[0-9]{8}$' then
+    raise exception 'Ingresa un celular chileno válido.';
+  end if;
+
+  update public.profiles
+     set full_name = safe_name,
+         phone = p_phone
+   where id = auth.uid();
+
+  if not found then
+    raise exception 'No se encontró el perfil de esta cuenta.';
+  end if;
+
+  update auth.users
+     set raw_user_meta_data =
+           coalesce(raw_user_meta_data, '{}'::jsonb)
+           || jsonb_build_object('full_name', safe_name, 'phone', p_phone),
+         updated_at = now()
+   where id = auth.uid();
+end;
+$$;
+
+create or replace function public.is_account_active()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select coalesce(
+    (
+      select profile.is_active
+        from public.profiles as profile
+       where profile.id = (select auth.uid())
+    ),
+    true
+  );
+$$;
 
 create or replace function public.is_admin()
 returns boolean
 language sql
 stable
+security definer
 set search_path = ''
 as $$
-  select coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '') = 'admin';
+  select exists (
+    select 1
+      from auth.users as auth_user
+     where auth_user.id = (select auth.uid())
+       and coalesce(auth_user.raw_app_meta_data ->> 'role', '') in ('admin', 'owner')
+       and public.is_account_active()
+  );
 $$;
+
+create or replace function public.is_owner()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+      from auth.users as auth_user
+     where auth_user.id = (select auth.uid())
+       and coalesce(auth_user.raw_app_meta_data ->> 'role', '') = 'owner'
+       and public.is_account_active()
+  );
+$$;
+
+update auth.users
+   set raw_app_meta_data =
+         coalesce(raw_app_meta_data, '{}'::jsonb)
+         || jsonb_build_object('role', 'owner'),
+       updated_at = now()
+ where lower(email) = lower('armoniareikiyterapiafloral@gmail.com')
+   and coalesce(raw_app_meta_data ->> 'role', '') = 'admin';
 
 create or replace function public.prepare_quote_request()
 returns trigger
@@ -241,19 +375,24 @@ set search_path = ''
 as $$
 declare
   current_price integer;
-  account_is_active boolean;
+  verified_email text;
 begin
   if auth.uid() is null then
-    raise exception 'Debes iniciar sesión para solicitar una cotización.';
+    raise exception 'Verifica tu correo antes de solicitar una cotización.';
   end if;
 
-  select is_active
-    into account_is_active
-    from public.profiles
-   where id = auth.uid();
-
-  if not coalesce(account_is_active, false) then
+  if exists (
+    select 1
+      from public.profiles
+     where id = auth.uid()
+       and not is_active
+  ) then
     raise exception 'Esta cuenta no puede enviar cotizaciones. Contacta a Armonía.';
+  end if;
+
+  verified_email := lower(trim(coalesce(auth.jwt() ->> 'email', '')));
+  if verified_email = '' then
+    raise exception 'No se encontró el correo verificado. Solicita un nuevo código.';
   end if;
 
   if new.preferred_date < current_date then
@@ -294,6 +433,7 @@ begin
   perform public.consume_quote_verification();
 
   new.user_id := auth.uid();
+  new.customer_email := verified_email;
   new.price_clp := current_price;
   new.status := 'pending';
   return new;
@@ -319,7 +459,14 @@ begin
     raise exception 'No tienes permiso para cambiar el estado de las solicitudes.';
   end if;
 
-  if p_new_status not in ('pending', 'reviewing', 'confirmed', 'cancelled') then
+  if p_new_status not in (
+    'pending',
+    'reviewing',
+    'accepted',
+    'confirmed',
+    'rejected',
+    'cancelled'
+  ) then
     raise exception 'El estado solicitado no es válido.';
   end if;
 
@@ -343,12 +490,21 @@ security definer
 set search_path = ''
 as $$
 begin
-  if not public.is_admin() then
+  if not public.is_owner() then
     raise exception 'No tienes permiso para administrar usuarios.';
   end if;
 
   if p_user_id = auth.uid() and not p_is_active then
     raise exception 'No puedes desactivar tu propia cuenta de administración.';
+  end if;
+
+  if exists (
+    select 1
+      from auth.users
+     where id = p_user_id
+       and raw_app_meta_data ->> 'role' = 'owner'
+  ) then
+    raise exception 'No se puede suspender a la cuenta propietaria.';
   end if;
 
   update public.profiles
@@ -358,6 +514,73 @@ begin
   if not found then
     raise exception 'No se encontró la cuenta.';
   end if;
+end;
+$$;
+
+create or replace function public.admin_list_user_roles()
+returns table (user_id uuid, admin_enabled boolean, owner_enabled boolean)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if not public.is_admin() then
+    raise exception 'No tienes permiso para consultar los roles de usuarios.';
+  end if;
+
+  return query
+    select profile.id,
+           coalesce(auth_user.raw_app_meta_data ->> 'role', '') = 'admin',
+           coalesce(auth_user.raw_app_meta_data ->> 'role', '') = 'owner'
+      from public.profiles as profile
+      join auth.users as auth_user on auth_user.id = profile.id;
+end;
+$$;
+
+create or replace function public.admin_set_user_admin(
+  p_user_id uuid,
+  p_is_admin boolean
+)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  current_app_metadata jsonb;
+begin
+  if not public.is_owner() then
+    raise exception 'No tienes permiso para administrar roles.';
+  end if;
+
+  if p_user_id = auth.uid() and not p_is_admin then
+    raise exception 'No puedes quitarte tus propios permisos de administración.';
+  end if;
+
+  select auth_user.raw_app_meta_data
+    into current_app_metadata
+    from auth.users as auth_user
+    join public.profiles as profile on profile.id = auth_user.id
+   where auth_user.id = p_user_id
+     and auth_user.email_confirmed_at is not null;
+
+  if not found then
+    raise exception 'Solo puedes asignar permisos a una cuenta registrada y confirmada.';
+  end if;
+
+  if coalesce(current_app_metadata ->> 'role', '') = 'owner' then
+    raise exception 'La cuenta propietaria no se puede modificar desde el panel.';
+  end if;
+
+  update auth.users
+     set raw_app_meta_data = case
+       when p_is_admin then
+         coalesce(current_app_metadata, '{}'::jsonb) || jsonb_build_object('role', 'admin')
+       else
+         coalesce(current_app_metadata, '{}'::jsonb) - 'role'
+     end,
+         updated_at = now()
+   where id = p_user_id;
 end;
 $$;
 
@@ -391,8 +614,14 @@ create policy "Profiles visible to owner and admins"
 drop policy if exists "Users update their own profile" on public.profiles;
 create policy "Users update their own profile"
   on public.profiles for update to authenticated
-  using (id = (select auth.uid()))
-  with check (id = (select auth.uid()));
+  using (
+    id = (select auth.uid())
+    and (select public.is_account_active())
+  )
+  with check (
+    id = (select auth.uid())
+    and (select public.is_account_active())
+  );
 
 drop policy if exists "Public can read active services" on public.services;
 create policy "Public can read active services"
@@ -409,6 +638,46 @@ create policy "Admins update services"
   on public.services for update to authenticated
   using ((select public.is_admin()))
   with check ((select public.is_admin()));
+
+drop policy if exists "Admins insert services" on public.services;
+create policy "Admins insert services"
+  on public.services for insert to authenticated
+  with check ((select public.is_admin()));
+
+insert into storage.buckets (
+  id,
+  name,
+  public,
+  file_size_limit,
+  allowed_mime_types
+)
+values (
+  'service-images',
+  'service-images',
+  true,
+  5242880,
+  array['image/jpeg', 'image/png', 'image/webp']
+)
+on conflict (id) do update
+  set public = excluded.public,
+      file_size_limit = excluded.file_size_limit,
+      allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists "Admins upload service images" on storage.objects;
+create policy "Admins upload service images"
+  on storage.objects for insert to authenticated
+  with check (
+    bucket_id = 'service-images'
+    and (select public.is_admin())
+  );
+
+drop policy if exists "Admins remove service images" on storage.objects;
+create policy "Admins remove service images"
+  on storage.objects for delete to authenticated
+  using (
+    bucket_id = 'service-images'
+    and (select public.is_admin())
+  );
 
 drop policy if exists "Public can read site content" on public.site_content;
 create policy "Public can read site content"
@@ -429,7 +698,13 @@ create policy "Admins update site content"
 drop policy if exists "Users read their own requests and admins read all" on public.quote_requests;
 create policy "Users read their own requests and admins read all"
   on public.quote_requests for select to authenticated
-  using (user_id = (select auth.uid()) or (select public.is_admin()));
+  using (
+    (
+      user_id = (select auth.uid())
+      and (select public.is_account_active())
+    )
+    or (select public.is_admin())
+  );
 
 drop policy if exists "Users create their own requests" on public.quote_requests;
 create policy "Users create their own requests"
@@ -445,9 +720,20 @@ create policy "Users create their own requests"
 
 grant select on public.profiles to authenticated;
 revoke update on public.profiles from authenticated;
-grant update (full_name, phone) on public.profiles to authenticated;
 grant select on public.services to anon, authenticated;
 grant update (
+  name,
+  duration_minutes,
+  price_clp,
+  is_active,
+  short_description,
+  description,
+  includes,
+  image_url,
+  display_order
+) on public.services to authenticated;
+grant insert (
+  id,
   name,
   duration_minutes,
   price_clp,
@@ -467,4 +753,18 @@ revoke all on function public.admin_set_quote_status(uuid, text) from public;
 grant execute on function public.admin_set_quote_status(uuid, text) to authenticated;
 revoke all on function public.admin_set_profile_active(uuid, boolean) from public;
 grant execute on function public.admin_set_profile_active(uuid, boolean) to authenticated;
+revoke all on function public.admin_list_user_roles() from public;
+grant execute on function public.admin_list_user_roles() to authenticated;
+revoke all on function public.admin_set_user_admin(uuid, boolean) from public;
+grant execute on function public.admin_set_user_admin(uuid, boolean) to authenticated;
+revoke all on function public.update_my_profile(text, text) from public;
+grant execute on function public.update_my_profile(text, text) to authenticated;
+revoke all on function public.is_account_active() from public;
+grant execute on function public.is_account_active() to authenticated;
+revoke all on function public.is_owner() from public;
+grant execute on function public.is_owner() to authenticated;
+revoke all on function public.is_admin() from public;
+grant execute on function public.is_admin() to authenticated;
 revoke all on function public.consume_quote_verification() from public, anon, authenticated;
+
+notify pgrst, 'reload schema';

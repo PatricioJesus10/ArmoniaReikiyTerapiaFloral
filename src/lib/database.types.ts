@@ -1,4 +1,10 @@
-export type QuoteStatus = "pending" | "reviewing" | "confirmed" | "cancelled";
+export type QuoteStatus =
+  | "pending"
+  | "reviewing"
+  | "accepted"
+  | "confirmed"
+  | "rejected"
+  | "cancelled";
 
 export interface Database {
   public: {
@@ -88,6 +94,7 @@ export interface Database {
         Row: {
           id: string;
           user_id: string;
+          customer_email: string;
           service_id: string;
           price_clp: number;
           preferred_date: string;
@@ -99,6 +106,7 @@ export interface Database {
         Insert: {
           id?: string;
           user_id?: string;
+          customer_email: string;
           service_id: string;
           price_clp?: number;
           preferred_date: string;
@@ -116,13 +124,6 @@ export interface Database {
             columns: ["service_id"];
             isOneToOne: false;
             referencedRelation: "services";
-            referencedColumns: ["id"];
-          },
-          {
-            foreignKeyName: "quote_requests_user_id_fkey";
-            columns: ["user_id"];
-            isOneToOne: false;
-            referencedRelation: "profiles";
             referencedColumns: ["id"];
           },
         ];
@@ -143,6 +144,36 @@ export interface Database {
           p_is_active: boolean;
         };
         Returns: undefined;
+      };
+      admin_list_user_roles: {
+        Args: Record<PropertyKey, never>;
+        Returns: Array<{
+          user_id: string;
+          admin_enabled: boolean;
+          owner_enabled: boolean;
+        }>;
+      };
+      admin_set_user_admin: {
+        Args: {
+          p_user_id: string;
+          p_is_admin: boolean;
+        };
+        Returns: undefined;
+      };
+      update_my_profile: {
+        Args: {
+          p_full_name: string;
+          p_phone: string;
+        };
+        Returns: undefined;
+      };
+      is_account_active: {
+        Args: Record<PropertyKey, never>;
+        Returns: boolean;
+      };
+      is_owner: {
+        Args: Record<PropertyKey, never>;
+        Returns: boolean;
       };
       is_admin: {
         Args: Record<PropertyKey, never>;

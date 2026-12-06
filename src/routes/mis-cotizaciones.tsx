@@ -4,6 +4,7 @@ import { useAuth } from "@/auth/auth-provider";
 import { PageHero } from "@/components/site";
 import { SupabaseSetupNotice } from "@/components/supabase-setup-notice";
 import { formatCLP } from "@/data/services";
+import type { QuoteStatus } from "@/lib/database.types";
 import { supabase } from "@/lib/supabase";
 
 export const Route = createFileRoute("/mis-cotizaciones")({
@@ -17,15 +18,17 @@ interface QuoteRow {
   preferred_date: string;
   preferred_time: string;
   message: string | null;
-  status: "pending" | "reviewing" | "confirmed" | "cancelled";
+  status: QuoteStatus;
   created_at: string;
   services: { name: string; duration_minutes: number } | null;
 }
 
 const statusLabels: Record<QuoteRow["status"], string> = {
   pending: "Pendiente de revisión",
-  reviewing: "En coordinación",
+  reviewing: "En revisión",
+  accepted: "Aceptada",
   confirmed: "Confirmada",
+  rejected: "Rechazada",
   cancelled: "Cancelada",
 };
 

@@ -40,6 +40,7 @@ function QuotePage() {
   const [date, setDate] = useState("");
   const [time, setTime] = useState("");
   const [message, setMessage] = useState("");
+  const [quoteEmail, setQuoteEmail] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -54,10 +55,16 @@ function QuotePage() {
     activeServices[0] ??
     services[0];
   const serviceId = selectedService.id;
+  const verificationEmail = (user?.email ?? quoteEmail).trim().toLowerCase();
 
   async function handleSendQuoteCode() {
-    if (!user?.email) {
-      setError("La cuenta no tiene un correo electrónico asociado.");
+    const email = verificationEmail;
+    if (!email) {
+      setError("Ingresa tu correo electrónico para recibir el código.");
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setError("Ingresa un correo electrónico válido.");
       return;
     }
 
@@ -67,9 +74,10 @@ function QuotePage() {
     setCreatedId(null);
     setCreatedPrice(null);
     try {
-      await sendQuoteOtp(user.email);
+      await sendQuoteOtp(email);
+      setQuoteEmail(email);
       setQuoteCodeSent(true);
-      setNotice(`Enviamos un código de 6 dígitos a ${user.email}.`);
+      setNotice(`Enviamos un código de verificación a ${email}. Puede tener 6 u 8 dígitos.`);
     } catch (caught: unknown) {
       setError(getErrorMessage(caught, "No se pudo enviar el código. Intenta nuevamente."));
     } finally {
@@ -78,12 +86,13 @@ function QuotePage() {
   }
 
   async function handleVerifyQuoteCode() {
-    if (!user?.email) return;
+    const email = verificationEmail;
+    if (!email) return;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      await verifyQuoteOtp(user.email, quoteCode, user.id);
+      await verifyQuoteOtp(email, quoteCode, user?.id);
       setQuoteVerified(true);
       setNotice("Correo verificado. Ahora puedes enviar tu cotización.");
     } catch (caught: unknown) {
@@ -108,6 +117,7 @@ function QuotePage() {
       const { data, error: insertError } = await requireSupabase()
         .from("quote_requests")
         .insert({
+          customer_email: verificationEmail,
           service_id: serviceId,
           preferred_date: date,
           preferred_time: time,
@@ -146,27 +156,11 @@ function QuotePage() {
             <p className="rounded-3xl bg-card p-7 text-muted-foreground shadow-soft">
               Comprobando tu sesión…
             </p>
-          ) : !user ? (
-            <div className="rounded-3xl border border-primary/20 bg-card p-7 shadow-soft sm:p-9">
-              <h2 className="font-display text-3xl font-semibold text-primary">
-                Inicia sesión para cotizar
-              </h2>
-              <p className="mt-3 text-muted-foreground">
-                Tu cuenta permite guardar la solicitud de forma privada y revisar
-                su estado después.
-              </p>
-              <Link
-                to="/cuenta"
-                search={{ siguiente: "cotizar", servicio: serviceId }}
-                className="bg-aurora-deep mt-6 inline-flex rounded-full px-6 py-3 font-semibold text-primary-foreground"
-              >
-                Iniciar sesión o crear cuenta
-              </Link>
-            </div>
           ) : (
             <div className="rounded-3xl border border-border bg-card p-7 shadow-soft sm:p-9">
               <p className="text-sm text-muted-foreground">
-                Solicitud para <strong>{user.email}</strong>
+                No necesitas crear una cuenta ni una contraseña. Verificaremos tu
+                correo antes de guardar la solicitud.
               </p>
               <h2 className="mt-2 font-display text-3xl font-semibold">
                 Cuéntame qué necesitas
@@ -215,13 +209,29 @@ function QuotePage() {
               ) : !quoteVerified ? (
                 <div className="mt-6 grid gap-4 rounded-2xl bg-secondary/60 p-5">
                   <p className="text-sm text-muted-foreground">
-                    Para evitar solicitudes automatizadas, confirma que tienes
-                    acceso a <strong>{user.email}</strong>. Se enviará un código
-                    de un solo uso y luego podrás enviar una cotización.
+                    Te enviaremos un código de un solo uso. Solo después de
+                    verificarlo podrás enviar la cotización.
                   </p>
+                  <label className="grid gap-1.5 text-sm font-semibold">
+                    Correo electrónico
+                    <input
+                      type="email"
+                      autoComplete="email"
+                      maxLength={254}
+                      required
+                      value={user?.email ?? quoteEmail}
+                      disabled={Boolean(user?.email)}
+                      onChange={(event) => {
+                        setQuoteEmail(event.target.value);
+                        setQuoteCodeSent(false);
+                        setQuoteCode("");
+                      }}
+                      className="rounded-xl border border-input bg-background px-4 py-3 font-normal outline-none focus:ring-2 focus:ring-ring disabled:opacity-70"
+                    />
+                  </label>
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || !verificationEmail}
                     onClick={() => void handleSendQuoteCode()}
                     className="bg-aurora-deep rounded-full px-6 py-3 font-semibold text-primary-foreground shadow-soft disabled:cursor-wait disabled:opacity-60"
                   >
@@ -240,17 +250,17 @@ function QuotePage() {
                       className="grid gap-3"
                     >
                       <label className="grid gap-1.5 text-sm font-semibold">
-                        Código de 6 dígitos
+                        Código de 6 u 8 dígitos
                         <input
                           autoComplete="one-time-code"
                           inputMode="numeric"
-                          pattern="[0-9]{6}"
-                          maxLength={6}
+                          pattern="[0-9]{6}|[0-9]{8}"
+                          maxLength={8}
                           required
                           value={quoteCode}
                           onChange={(event) =>
                             setQuoteCode(
-                              event.target.value.replace(/\D/g, "").slice(0, 6),
+                              event.target.value.replace(/\D/g, "").slice(0, 8),
                             )
                           }
                           className="rounded-xl border border-input bg-background px-4 py-3 font-normal tracking-[0.3em] outline-none focus:ring-2 focus:ring-ring"
@@ -258,7 +268,10 @@ function QuotePage() {
                       </label>
                       <button
                         type="submit"
-                        disabled={busy || quoteCode.length !== 6}
+                        disabled={
+                          busy ||
+                          (quoteCode.length !== 6 && quoteCode.length !== 8)
+                        }
                         className="rounded-full border border-primary/30 px-6 py-3 font-semibold text-primary disabled:opacity-50"
                       >
                         {busy ? "Verificando…" : "Verificar código"}
@@ -268,6 +281,9 @@ function QuotePage() {
                 </div>
               ) : (
               <form onSubmit={(event) => void handleSubmit(event)} className="mt-6 grid gap-5">
+                <p className="rounded-xl bg-secondary p-3 text-sm text-secondary-foreground">
+                  Correo verificado: <strong>{verificationEmail}</strong>
+                </p>
                 <label className="grid gap-2 text-sm font-semibold">
                   Servicio
                   <select

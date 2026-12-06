@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { services as defaultServices, type Service } from "@/data/services";
+import defaultServiceImage from "@/assets/armonia-bienvenida.jpg";
 import { getErrorMessage } from "@/lib/error-message";
 import { supabase } from "@/lib/supabase";
 
@@ -86,7 +87,7 @@ export function SiteDataProvider({ children }: { children: ReactNode }) {
           image:
             row.image_url?.startsWith("https://")
               ? row.image_url
-              : fallback?.image ?? "",
+              : fallback?.image ?? defaultServiceImage,
           imageUrl: row.image_url,
           short: row.short_description,
           description: row.description,

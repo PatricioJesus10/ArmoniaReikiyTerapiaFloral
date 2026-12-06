@@ -30,7 +30,7 @@ interface AuthContextValue {
   verifyQuoteOtp: (
     email: string,
     token: string,
-    expectedUserId: string,
+    expectedUserId?: string,
   ) => Promise<void>;
   signOut: () => Promise<void>;
 }
@@ -97,6 +97,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       email: details.email,
       password: details.password,
       options: {
+        emailRedirectTo: window.location.origin,
         data: {
           full_name: details.fullName,
           phone: details.phone,
@@ -125,6 +126,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const { error } = await requireSupabase().auth.resend({
       type: "signup",
       email,
+      options: { emailRedirectTo: window.location.origin },
     });
     if (error) throw error;
   }, []);
@@ -132,21 +134,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const sendQuoteOtp = useCallback(async (email: string) => {
     const { error } = await requireSupabase().auth.signInWithOtp({
       email,
-      options: { shouldCreateUser: false },
+      options: { shouldCreateUser: true },
     });
     if (error) throw error;
   }, []);
 
   const verifyQuoteOtp = useCallback(
-    async (email: string, token: string, expectedUserId: string) => {
+    async (email: string, token: string, expectedUserId?: string) => {
       const { data, error } = await requireSupabase().auth.verifyOtp({
         email,
         token,
         type: "email",
       });
       if (error) throw error;
-      if (!data.session || data.user?.id !== expectedUserId) {
-        throw new Error("La verificación no corresponde a la cuenta actual.");
+      if (
+        !data.session ||
+        !data.user ||
+        data.user.email?.toLowerCase() !== email.trim().toLowerCase() ||
+        (expectedUserId && data.user.id !== expectedUserId)
+      ) {
+        throw new Error("La verificación no corresponde al correo indicado.");
       }
     },
     [],
